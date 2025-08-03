@@ -179,9 +179,9 @@ class SatelliteSwarm:
             mirror_states = np.array(mirror_states)
             relay_positions = np.array(relay_positions)
 
-            for i, mirror in enumerate(self.mirrors):
-                _, target_idx = find_target_relay(mirror_states[i], relay_positions)
-                self.target_history[k, i] = target_idx
+            # Get all target indices for all mirrors at once
+            target_indices, _ = find_target_relay(mirror_states, relay_positions, self.mirror_deadzone_angles)
+            self.target_history[k, :] = target_indices
 
     def dynamics(self, t, state):
         # Unpack state vector
@@ -223,29 +223,10 @@ class SatelliteSwarm:
             self.n_relays, self.state_size
         )
 
-        # mirror_states = [
-        #     state[i*self.state_size:(i+1)*self.state_size]
-        #     for i in range(self.n_mirrors)
-        # ]
-        
-        # relay_states = [
-        #     state[(self.n_mirrors+i)*self.state_size:(self.n_mirrors+i+1)*self.state_size]
-        #     for i in range(self.n_relays)
-        # ]
-
-        # # Compare each element of the arrays
-        # mirror_same = all(np.array_equal(mirror_states_sliced[i], mirror_states[i]) for i in range(self.n_mirrors))
-        # relay_same = all(np.array_equal(relay_states_sliced[i], relay_states[i]) for i in range(self.n_relays))
-
-        # print("Mirror extraction equivalent:", mirror_same)
-        # print("Relay extraction equivalent:", relay_same)
-
         mirror_states = np.array(mirror_states_sliced)
         relay_states = np.array(relay_states_sliced)
         # Get relay positions (vectorized)
-        # relay_positions = relay_states[:, :3]  # Extract x,y,z columns
-        relay_positions = [relay.get_position(relay_states[i]) for i, relay in enumerate(self.relays)]
-        relay_positions = np.array(relay_positions)
+        relay_positions = relay_states[:, :3]  # Extract x,y,z columns
         
         # Vectorized mirror dynamics
         mirror_derivs = vectorized_mirror_dynamics(

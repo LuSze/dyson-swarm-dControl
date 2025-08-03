@@ -45,48 +45,59 @@ def orbital_elements_to_state(a, e, i, omega, Omega, f, mu):
     v_vec = np.dot(R, [vx_p, vy_p, vz_p])
     return np.concatenate((r_vec, v_vec))
 
-@njit 
-def find_target_relay(state, relay_positions, deadzone_angle=np.cos(np.deg2rad(120))):
-    x, y, z, _, _, _ = state
-    mirror = np.array([x,y,z])
-    mirror_normalized = mirror / np.linalg.norm(mirror)
+# @njit 
+def find_target_relay(mirror_states, relay_positions, deadzone_angles):
 
-    # dot products on the normalized mirror and relay_positions
-    dot_products = np.dot(
-        relay_positions / np.linalg.norm(relay_positions),
-        mirror_normalized)
-    sorted_indices = np.argsort(dot_products)[::-1] # reverse the order from biggest to smallest
+    # compute the positions from relays to each mirror (this should give a N_mirror x N_relay matrix)
+    mirror_positions = mirror_states[:, :3]
+    mirror_positions_normalized = mirror_positions / np.linalg.norm(mirror_positions, axis=1, keepdims=True)
 
-    # check the sorted array for angles and then for distance
-    # terminates early if in the next step the distance didn't improve
-    best_distance = np.inf
-    target_index = -1
-    for i in sorted_indices:
-        relay = relay_positions[i]
-        # relay_normalized = relay / np.linalg.norm(relay)
+    # sort for closest to farthest relay to mirrors
 
-        mirror_to_relay = relay - mirror
-        mirror_to_relay_normalized = mirror_to_relay / np.linalg.norm(mirror_to_relay)
+    # Compute all pairwise vectors: shape (N_mirrors, N_relays, 3)
+    mirrors_to_relays_vectors = relay_positions[None, :, :] - mirror_positions[:, None, :]
+    mirrors_to_relays_vectors_normalized = mirrors_to_relays_vectors / np.linalg.norm(mirrors_to_relays_vectors, axis=2, keepdims=True)
 
-        # check angles
-        # at 120° the deadzone is at -0.5 = cos(120°)
-        # if the dot product returns a smaller value than this, it means that the angle is >120°
-        # in this case, pass on this i and go to the next
-        if np.dot(-mirror_normalized, mirror_to_relay_normalized) <= deadzone_angle:
-            pass
-        else:
-            # check distance
-            if np.linalg.norm(relay) < best_distance:
-                best_distance = np.linalg.norm(relay)
-                target_index = sorted_indices[i]
-            # exit the for loop if distance wasn't improved
-            else:
-                break
+    mirrors_to_relays_distances = np.linalg.norm(mirrors_to_relays_vectors, axis=2)
+    sorted_indices = np.argsort(mirrors_to_relays_distances, axis=1)
 
-    if target_index >= 0:
-        return relay_positions[sorted_indices][target_index], target_index
-    else:
-        return np.zeros(3, dtype=np.float64), -1 # looking at Sun if reflection not possible
+    # compute the cosine angles
+    cos_angles = np.einsum(
+        'ij,ijk->ik',
+        -mirror_positions_normalized,
+        mirrors_to_relays_vectors_normalized
+    )
+
+    # print(cos_angles)
+
+    # create a mask from comparing cosine angles with deadzone_angles
+    # cos_angles: shape (N_mirrors, N_relays)
+    # deadzone_angles: shape (N_mirrors, 1)
+    outside_deadzone_mask = cos_angles > deadzone_angles[:, None]  # shape (N_mirrors, N_relays)
+
+    # apply this mask an choose the first non-zero element for each mirror
+    # sorted_indices: (N_mirrors, N_relays)
+    # outside_deadzone_mask: (N_mirrors, N_relays)
+    # relay_positions: (N_relays, 3)
+
+    # Mask sorted relays for each mirror
+    sorted_mask = np.take_along_axis(outside_deadzone_mask, sorted_indices, axis=1)
+
+    # Find first valid relay index for each mirror (returns -1 if none found)
+    first_valid = np.argmax(sorted_mask, axis=1)
+    no_valid = ~np.any(sorted_mask, axis=1)
+    first_valid[no_valid] = -1
+
+    # Get the relay indices
+    target_indices = np.full(sorted_indices.shape[0], -1, dtype=np.int64)
+    target_indices[~no_valid] = np.take_along_axis(sorted_indices, first_valid[:, None], axis=1)[~no_valid, 0]
+
+    # Get the relay positions
+    target_relay_positions = np.zeros((sorted_indices.shape[0], 3), dtype=np.float64)
+    valid_mask = target_indices != -1
+    target_relay_positions[valid_mask] = relay_positions[target_indices[valid_mask]]
+
+    return target_indices, target_relay_positions
 
 @njit 
 def calculate_radiation_pressure(state, target, sail_area, mass, r):
@@ -109,12 +120,14 @@ def calculate_radiation_pressure(state, target, sail_area, mass, r):
 
     return a_rad_mag * -mirror_normal # radiation pressure acts opposite to normal
 
-@njit 
+# @njit 
 def vectorized_mirror_dynamics(mirror_states, relay_positions, masses, sail_areas, 
                               M_central, deadzone_angles):
     
     n_mirrors = mirror_states.shape[0]
     derivatives = np.empty((n_mirrors, 6), dtype=np.float64)
+
+    target_posistions, _ = find_target_relay(mirror_states, relay_positions, deadzone_angles)
     
     for i in range(n_mirrors):
         state = mirror_states[i]
@@ -124,10 +137,9 @@ def vectorized_mirror_dynamics(mirror_states, relay_positions, masses, sail_area
         # Gravitational acceleration
         a_grav = -G * M_central / (r*r*r) * np.array([x, y, z])
         
-        # Find target and calculate radiation pressure
-        target_pos, _ = find_target_relay(state, relay_positions, deadzone_angles[i])
+        # Find calculate radiation pressure
         a_rad = calculate_radiation_pressure(
-            state, target_pos, sail_areas[i], masses[i], r
+            state, target_posistions[i], sail_areas[i], masses[i], r
         )
         
         a_total = a_grav + a_rad
